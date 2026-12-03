@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.11.17.1"
+  version: "26.12.3.1"
   device_description: TEMP_PRO-1 made by Apollo Automation - version ${version}.
 
   # Manifest URL bases. Stable = GitHub Pages (main branch builds).
@@ -244,9 +244,17 @@ ethernet:
                 - delay: 500ms
                 - lambda: "App.safe_reboot();"
         else:
+          # Skip link blips, like the boot path does
+          - wait_until:
+              condition:
+                ethernet.connected:
+              timeout: 20s
           - if:
               condition:
-                lambda: "return id(wifi_fallback_on);"
+                and:
+                  - lambda: "return id(wifi_fallback_on);"
+                  - not:
+                      ethernet.connected:
               then:
                 - script.execute: wifi_reenable_radio
     - component.update: network_connection
@@ -401,6 +409,7 @@ api:
                 condition:
                   and:
                     - lambda: 'return !id(alarm_triggered_on_wake);'
+                    - lambda: 'return !id(fw_update_pending);'
                     - switch.is_off: prevent_sleep
                     - binary_sensor.is_off: ota_mode
                     # A wired device never deep sleeps
@@ -412,6 +421,11 @@ api:
                       id: deep_sleep_1
 
 globals:
+  # Set by Update Firmware until its install finishes or is skipped
+  - id: fw_update_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
   - id: cycleCounter
     type: int
     restore_value: no
@@ -556,6 +570,11 @@ binary_sensor:
                   then:
                     - switch.turn_on: prevent_sleep
                     - lambda: "id(deep_sleep_1).prevent_deep_sleep();"
+                    # Confirm Prevent Sleep on with a chirp and status colour
+                    - rtttl.play:
+                        id: rtttl_buzzer
+                        rtttl: "on:d=16,o=6,b=200:c,e,g"
+                    - script.execute: statusCheck
                   else:
                     # Show the status colour for its full window, then run the
                     # self-test. Non-blocking waits keep the main loop running.
@@ -623,6 +642,7 @@ binary_sensor:
               and:
                 - switch.is_off: prevent_sleep
                 - binary_sensor.is_off: ota_mode
+                - lambda: 'return !id(fw_update_pending);'
                 # Not on Ethernet: no IP, no cable link, and not inside the
                 # 60s link-blip window (see ethernet_rearm_sleep)
                 - lambda: "return !id(ethernet_1).is_connected() && !id(eth_link_up) && !id(ethernet_rearm_sleep).is_running();"
@@ -649,6 +669,7 @@ binary_sensor:
             condition:
               and:
                 - switch.is_off: prevent_sleep
+                - lambda: 'return !id(fw_update_pending);'
                 # Not on Ethernet: no IP, no cable link, and not inside the
                 # 60s link-blip window (see ethernet_rearm_sleep)
                 - lambda: "return !id(ethernet_1).is_connected() && !id(eth_link_up) && !id(ethernet_rearm_sleep).is_running();"
@@ -736,12 +757,12 @@ sensor:
       name: "PM <10µm Weight concentration"
       id: pm_10_0
       accuracy_decimals: 1
-    nox:
+    nox_index:
       name: "NOX Index"
       id: sen_nox
       disabled_by_default: true
       accuracy_decimals: 1
-    voc:
+    voc_index:
       name: "VOC Index"
       id: sen_voc
       disabled_by_default: true
@@ -1208,6 +1229,7 @@ button:
       - logger.log: "Applying firmware update for the selected channel"
       # OTA download needs the device awake for its whole duration.
       - lambda: |-
+          id(fw_update_pending) = true;
           id(deep_sleep_1).prevent_deep_sleep();
       - delay: 3s
       - script.execute: apply_ota_source
@@ -1610,6 +1632,7 @@ switch:
             condition:
               and:
                 - binary_sensor.is_off: ota_mode
+                - lambda: 'return !id(fw_update_pending);'
                 # Not on Ethernet: no IP, no cable link, and not inside the
                 # 60s link-blip window (see ethernet_rearm_sleep)
                 - lambda: "return !id(ethernet_1).is_connected() && !id(eth_link_up) && !id(ethernet_rearm_sleep).is_running();"
@@ -1752,6 +1775,7 @@ script:
               - switch.is_off: prevent_sleep
               - binary_sensor.is_off: ota_mode
               - lambda: "return !id(alarm_triggered_on_wake);"
+              - lambda: "return !id(fw_update_pending);"
           then:
             - lambda: |-
                 ESP_LOGI("Apollo", "Ethernet down for 60s; deep sleep allowed again");
@@ -1980,6 +2004,7 @@ script:
           }
           if (why != nullptr) {
             ESP_LOGW("firmware", "Firmware Update: %s (%s); not installing", why, src);
+            id(fw_update_pending) = false;
             // Nothing is being flashed: let the unit sleep again, unless something
             // else is holding it awake (prevent_sleep, OTA mode, an active alarm,
             // or Ethernet: no IP, no cable link, and not inside the 60s link-blip
@@ -1992,6 +2017,22 @@ script:
           ESP_LOGI("firmware", "Installing %s", fw.c_str());
           id(deep_sleep_1).prevent_deep_sleep();
           id(update_http_request).perform(true);
+      # Success reboots; a failed download returns here
+      - if:
+          condition:
+            lambda: "return id(fw_update_pending);"
+          then:
+            - delay: 1s
+            - wait_until:
+                timeout: 10min
+                condition:
+                  lambda: "return id(update_http_request).state != update::UPDATE_STATE_INSTALLING;"
+            - lambda: |-
+                ESP_LOGW("firmware", "Firmware install did not complete");
+                id(fw_update_pending) = false;
+                if (!id(prevent_sleep).state && !id(ota_mode).state && !id(alarm_triggered_on_wake) &&
+                    !id(ethernet_1).is_connected() && !id(eth_link_up) && !id(ethernet_rearm_sleep).is_running())
+                  id(deep_sleep_1).allow_deep_sleep();
 
   - id: reportAllValues
     then:
@@ -2069,7 +2110,7 @@ select:
         - lambda: |-
             id(uart_ld2412).flush();
             uint32_t new_baud_rate = stoi(x);
-            ESP_LOGD("change_baud_rate", "Changing baud rate from %i to %i", id(uart_ld2412).get_baud_rate(), new_baud_rate);
+            ESP_LOGD("change_baud_rate", "Changing baud rate from %" PRIu32 " to %" PRIu32, id(uart_ld2412).get_baud_rate(), new_baud_rate);
             if (id(uart_ld2412).get_baud_rate() != new_baud_rate) {
               id(uart_ld2412).set_baud_rate(new_baud_rate);
               id(uart_ld2412).load_settings();
